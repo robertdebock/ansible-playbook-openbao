@@ -1,0 +1,202 @@
+#!/usr/bin/env ansible-playbook
+---
+- name: Install OpenBao
+  hosts: openbao
+  become: true
+  gather_facts: false
+
+  vars:
+    # The machines log in as an unprivileged user. A play variable: the role's
+    # argument spec does not list bootstrap_become, so it can't be a role parameter.
+    bootstrap_become: true
+
+  roles:
+    - role: robertdebock.bootstrap
+    - role: robertdebock.openbao
+
+- name: Create a CA on the controller
+  hosts: localhost
+  become: false
+  gather_facts: false
+
+  tasks:
+    - name: Create the PKI directory
+      ansible.builtin.file:
+        path: "{{ openbao_cluster_pki_dir }}"
+        state: directory
+        mode: "0700"
+
+    - name: Create the CA key
+      community.crypto.openssl_privatekey:
+        path: "{{ openbao_cluster_pki_dir }}/ca.key"
+        type: ECC
+        curve: secp256r1
+
+    - name: Create the CA signing request
+      community.crypto.openssl_csr:
+        path: "{{ openbao_cluster_pki_dir }}/ca.csr"
+        privatekey_path: "{{ openbao_cluster_pki_dir }}/ca.key"
+        common_name: OpenBao CA
+        use_common_name_for_san: false
+        basic_constraints:
+          - CA:TRUE
+        basic_constraints_critical: true
+        key_usage:
+          - keyCertSign
+          - cRLSign
+        key_usage_critical: true
+
+    - name: Create the CA certificate
+      community.crypto.x509_certificate:
+        path: "{{ openbao_cluster_pki_dir }}/ca.crt"
+        csr_path: "{{ openbao_cluster_pki_dir }}/ca.csr"
+        privatekey_path: "{{ openbao_cluster_pki_dir }}/ca.key"
+        provider: selfsigned
+
+- name: Create the node certificates on the controller
+  hosts: openbao
+  become: false
+  gather_facts: true
+
+  tasks:
+    - name: Create the node certificates
+      delegate_to: localhost
+      block:
+        - name: Create the node key
+          community.crypto.openssl_privatekey:
+            path: "{{ openbao_cluster_pki_dir }}/{{ inventory_hostname }}.key"
+            type: ECC
+            curve: secp256r1
+
+        - name: Create the node signing request
+          community.crypto.openssl_csr:
+            path: "{{ openbao_cluster_pki_dir }}/{{ inventory_hostname }}.csr"
+            privatekey_path: "{{ openbao_cluster_pki_dir }}/{{ inventory_hostname }}.key"
+            common_name: "{{ inventory_hostname }}"
+            subject_alt_name:
+              - "DNS:{{ inventory_hostname }}"
+              - "DNS:{{ ansible_facts['hostname'] }}"
+              - "DNS:localhost"
+              - "IP:{{ openbao_cluster_address }}"
+              - "IP:127.0.0.1"
+            extended_key_usage:
+              - serverAuth
+              - clientAuth
+
+        - name: Create the node certificate
+          community.crypto.x509_certificate:
+            path: "{{ openbao_cluster_pki_dir }}/{{ inventory_hostname }}.crt"
+            csr_path: "{{ openbao_cluster_pki_dir }}/{{ inventory_hostname }}.csr"
+            provider: ownca
+            ownca_path: "{{ openbao_cluster_pki_dir }}/ca.crt"
+            ownca_privatekey_path: "{{ openbao_cluster_pki_dir }}/ca.key"
+
+- name: Configure OpenBao
+  hosts: openbao
+  become: true
+  gather_facts: false
+
+  pre_tasks:
+    - name: Create the TLS directory
+      ansible.builtin.file:
+        path: "{{ openbao_cluster_tls_dir }}"
+        state: directory
+        owner: openbao
+        group: openbao
+        mode: "0750"
+
+    - name: Place the CA certificate, node certificate and key
+      ansible.builtin.copy:
+        src: "{{ openbao_cluster_pki_dir }}/{{ item.src }}"
+        dest: "{{ openbao_cluster_tls_dir }}/{{ item.dest }}"
+        owner: openbao
+        group: openbao
+        mode: "{{ item.mode }}"
+      loop:
+        - src: ca.crt
+          dest: ca.crt
+          mode: "0644"
+        - src: "{{ inventory_hostname }}.crt"
+          dest: tls.crt
+          mode: "0644"
+        - src: "{{ inventory_hostname }}.key"
+          dest: tls.key
+          mode: "0600"
+      loop_control:
+        label: "{{ item.dest }}"
+      notify:
+        - Restart OpenBao
+
+  roles:
+    - role: robertdebock.openbao_server
+
+- name: Initialize and unseal OpenBao
+  hosts: openbao
+  # Root, to read the CA certificate in the openbao-only TLS directory.
+  become: true
+  gather_facts: false
+  # Unseal the first node before the others join it.
+  serial: 1
+
+  tasks:
+    - name: Wait for the API
+      ansible.builtin.uri:
+        url: https://127.0.0.1:8200/v1/sys/seal-status
+        ca_path: "{{ openbao_cluster_tls_dir }}/ca.crt"
+      register: openbao_cluster_seal_status
+      until: openbao_cluster_seal_status.status == 200
+      retries: 30
+      delay: 2
+
+    - name: Initialize OpenBao
+      when:
+        - inventory_hostname == groups['openbao'][0]
+        - not openbao_cluster_seal_status.json.initialized
+      block:
+        - name: Run the initialization
+          ansible.builtin.uri:
+            url: https://127.0.0.1:8200/v1/sys/init
+            ca_path: "{{ openbao_cluster_tls_dir }}/ca.crt"
+            method: PUT
+            body_format: json
+            body:
+              secret_shares: "{{ openbao_cluster_key_shares }}"
+              secret_threshold: "{{ openbao_cluster_key_threshold }}"
+          register: openbao_cluster_init
+          changed_when: true
+          no_log: true
+
+        - name: Save the unseal keys and root token on the controller
+          ansible.builtin.copy:
+            content: "{{ openbao_cluster_init.json | to_nice_json }}"
+            dest: "{{ openbao_cluster_init_file }}"
+            mode: "0600"
+          delegate_to: localhost
+          become: false
+          no_log: true
+
+    - name: Unseal OpenBao
+      when:
+        - openbao_cluster_seal_status.json.sealed
+      block:
+        - name: Send the unseal keys
+          ansible.builtin.uri:
+            url: https://127.0.0.1:8200/v1/sys/unseal
+            ca_path: "{{ openbao_cluster_tls_dir }}/ca.crt"
+            method: PUT
+            body_format: json
+            body:
+              key: "{{ item }}"
+          loop: "{{ (lookup('ansible.builtin.file', openbao_cluster_init_file) | from_json)['keys_base64'][:openbao_cluster_key_threshold] }}"
+          changed_when: true
+          no_log: true
+
+        # A node that joins the cluster stays sealed until raft has replicated to it.
+        - name: Wait until OpenBao is unsealed
+          ansible.builtin.uri:
+            url: https://127.0.0.1:8200/v1/sys/seal-status
+            ca_path: "{{ openbao_cluster_tls_dir }}/ca.crt"
+          register: openbao_cluster_unsealed
+          until: not openbao_cluster_unsealed.json.sealed
+          retries: 30
+          delay: 2

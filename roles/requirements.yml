@@ -1,0 +1,8 @@
+---
+roles:
+  - name: robertdebock.bootstrap
+  - name: robertdebock.openbao
+  - name: robertdebock.openbao_server
+
+collections:
+  - name: community.crypto

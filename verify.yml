@@ -1,0 +1,92 @@
+#!/usr/bin/env ansible-playbook
+---
+- name: Verify every OpenBao node
+  hosts: openbao
+  # Root, to read the CA certificate in the openbao-only TLS directory.
+  become: true
+  gather_facts: false
+
+  vars:
+    verify_token: "{{ (lookup('ansible.builtin.file', openbao_cluster_init_file) | from_json)['root_token'] }}"
+
+  tasks:
+    - name: Read the health of the node
+      ansible.builtin.uri:
+        url: https://127.0.0.1:8200/v1/sys/health
+        ca_path: "{{ openbao_cluster_tls_dir }}/ca.crt"
+        # 200 = active, 429 = unsealed standby.
+        status_code:
+          - 200
+          - 429
+      register: verify_health
+
+    - name: Check that the node is initialized and unsealed
+      ansible.builtin.assert:
+        that:
+          - verify_health.json.initialized
+          - not verify_health.json.sealed
+        quiet: true
+
+    - name: Write a secret through every node
+      ansible.builtin.uri:
+        url: https://127.0.0.1:8200/v1/cubbyhole/verify-{{ inventory_hostname }}
+        ca_path: "{{ openbao_cluster_tls_dir }}/ca.crt"
+        method: PUT
+        headers:
+          X-Vault-Token: "{{ verify_token }}"
+        body_format: json
+        body:
+          written_by: "{{ inventory_hostname }}"
+        status_code: 204
+      no_log: true
+
+    - name: Read the secrets back through every node
+      ansible.builtin.uri:
+        url: https://127.0.0.1:8200/v1/cubbyhole/verify-{{ item }}
+        ca_path: "{{ openbao_cluster_tls_dir }}/ca.crt"
+        headers:
+          X-Vault-Token: "{{ verify_token }}"
+      loop: "{{ groups['openbao'] }}"
+      register: verify_read
+      failed_when:
+        - verify_read.json.data.written_by | default('') != item
+      no_log: true
+
+- name: Verify the raft cluster
+  hosts: openbao[0]
+  # Root, to read the CA certificate in the openbao-only TLS directory.
+  become: true
+  gather_facts: false
+
+  vars:
+    verify_token: "{{ (lookup('ansible.builtin.file', openbao_cluster_init_file) | from_json)['root_token'] }}"
+
+  tasks:
+    - name: Check that there is exactly one active node
+      ansible.builtin.assert:
+        that:
+          - groups['openbao'] | map('extract', hostvars, ['verify_health', 'status']) | select('equalto', 200) | list | length == 1
+        quiet: true
+
+    - name: Read the raft configuration
+      ansible.builtin.uri:
+        url: https://127.0.0.1:8200/v1/sys/storage/raft/configuration
+        ca_path: "{{ openbao_cluster_tls_dir }}/ca.crt"
+        headers:
+          X-Vault-Token: "{{ verify_token }}"
+      register: verify_raft
+      # Autopilot promotes a joined node to voter after a stabilization time.
+      until: verify_raft.json.data.config.servers | selectattr('voter') | list | length == groups['openbao'] | length
+      retries: 30
+      delay: 2
+
+    - name: Check that every node is a voter and there is one leader
+      ansible.builtin.assert:
+        that:
+          - verify_servers | map(attribute='node_id') | sort == groups['openbao'] | sort
+          - verify_servers | selectattr('voter') | list | length == groups['openbao'] | length
+          - verify_servers | selectattr('leader') | list | length == 1
+        fail_msg: "{{ verify_servers | to_json }}"
+        quiet: true
+      vars:
+        verify_servers: "{{ verify_raft.json.data.config.servers }}"

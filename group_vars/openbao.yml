@@ -1,0 +1,38 @@
+---
+# Settings for this playbook (prefixed openbao_cluster_ to stay apart from the roles' own variables).
+
+# Shamir unseal keys.
+openbao_cluster_key_shares: 5
+openbao_cluster_key_threshold: 3
+
+openbao_cluster_tls_dir: /opt/openbao/tls
+openbao_cluster_data_dir: /opt/openbao/data
+openbao_cluster_address: "{{ ansible_facts['default_ipv4']['address'] }}"
+
+# The openbao_server role.
+openbao_server_directories:
+  - "{{ openbao_cluster_data_dir }}"
+
+openbao_server_config: |
+  ui            = true
+  api_addr      = "https://{{ openbao_cluster_address }}:8200"
+  cluster_addr  = "https://{{ openbao_cluster_address }}:8201"
+
+  storage "raft" {
+    path    = "{{ openbao_cluster_data_dir }}"
+    node_id = "{{ inventory_hostname }}"
+  {% for host in groups['openbao'] %}
+
+    retry_join {
+      leader_api_addr     = "https://{{ hostvars[host]['ansible_facts']['default_ipv4']['address'] }}:8200"
+      leader_ca_cert_file = "{{ openbao_cluster_tls_dir }}/ca.crt"
+    }
+  {% endfor %}
+  }
+
+  listener "tcp" {
+    address         = "0.0.0.0:8200"
+    cluster_address = "0.0.0.0:8201"
+    tls_cert_file   = "{{ openbao_cluster_tls_dir }}/tls.crt"
+    tls_key_file    = "{{ openbao_cluster_tls_dir }}/tls.key"
+  }

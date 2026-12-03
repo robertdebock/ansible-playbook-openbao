@@ -1,0 +1,9 @@
+---
+# Controller paths; in "all" so the localhost play sees them too.
+
+# Where the playbook keeps the CA and the node certificates on the controller.
+openbao_cluster_pki_dir: "{{ playbook_dir }}/pki"
+
+# Where `bao operator init` output (unseal keys and root token) is saved on the controller.
+# Fine for a test cluster; use PGP-encrypted keys or an auto-unseal mechanism for anything real.
+openbao_cluster_init_file: "{{ playbook_dir }}/openbao-init.json"
