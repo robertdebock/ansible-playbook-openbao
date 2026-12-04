@@ -1,6 +1,7 @@
 ---
 roles:
   - name: robertdebock.bootstrap
+  - name: robertdebock.openbao_repository
   - name: robertdebock.openbao
   - name: robertdebock.openbao_server
 

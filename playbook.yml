@@ -12,6 +12,7 @@
 
   roles:
     - role: robertdebock.bootstrap
+    - role: robertdebock.openbao_repository
     - role: robertdebock.openbao
 
 - name: Create a CA on the controller
